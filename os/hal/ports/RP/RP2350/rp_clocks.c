@@ -67,6 +67,22 @@
 #error "RP_QMI_CONT_READ_MODE must be a single mode byte"
 #endif
 
+#if defined(RP_QMI_CLKDIV)
+/**
+ * @brief   RXDELAY used while the ring oscillator still clocks the core.
+ * @note    The QMI samples (CLKDIV + RXDELAY) half system clocks after the
+ *          SCK falling edge, and the next falling edge comes CLKDIV system
+ *          clocks after it. At the ring oscillator's clock the board's round
+ *          trip is negligible, so RXDELAY above CLKDIV would sample the next
+ *          bit. The board's RXDELAY is applied once PLL_SYS clocks the core.
+ */
+#if RP_QMI_RXDELAY > RP_QMI_CLKDIV
+#define RP_QMI_RXDELAY_EARLY    (RP_QMI_CLKDIV)
+#else
+#define RP_QMI_RXDELAY_EARLY    (RP_QMI_RXDELAY)
+#endif
+#endif
+
 #if defined(RP_QMI_CONT_READ_MODE)
 /**
  * @brief   Places a function in SRAM.
@@ -203,6 +219,26 @@ RP_QMI_RAMFUNC static bool rp_qmi_enter_cont_read(void) {
   return ok;
 }
 #endif /* RP_QMI_CONT_READ_MODE */
+
+#if defined(RP_QMI_CLKDIV)
+/**
+ * @brief   Writes QMI M0_TIMING and makes the next flash read use it.
+ *
+ * @param[in] timing    new M0_TIMING value
+ */
+static void rp_qmi_write_timing(uint32_t timing) {
+
+  QMI->M0_TIMING = timing;
+  /* DSB ensures the MMIO write reaches the QMI peripheral before the dummy
+   * flash read triggers a QMI transaction with the new timing. */
+  __asm volatile ("dsb sy" ::: "memory");
+  __asm volatile ("isb" ::: "memory");
+  /* Dummy flash read to flush any in-flight XIP prefetch with old timing. */
+  (void)(*(volatile uint32_t *)0x10000000U);
+  __asm volatile ("dsb sy" ::: "memory");
+  __asm volatile ("isb" ::: "memory");
+}
+#endif /* RP_QMI_CLKDIV */
 
 #if defined(RP_VREG_VSEL)
 /**
@@ -363,28 +399,20 @@ void rp_clock_init(void) {
   /* Update QMI M0_TIMING before switching PLL_SYS to the target frequency.
    * Bootloader timing may not be safe at the selected application clock, so
    * the board supplies a characterized CLKDIV and RXDELAY. Apply these values
-   * before raising sys_clk, then issue a dummy flash access and barriers.
+   * before raising sys_clk, with RXDELAY capped at CLKDIV until PLL_SYS
+   * clocks the core (RP_QMI_RXDELAY_EARLY).
    * Only CLKDIV, RXDELAY and, if the board sets RP_QMI_MIN_DESELECT,
    * MIN_DESELECT are replaced; all other fields (MAX_SELECT, COOLDOWN,
    * etc.) are preserved from the bootloader value. */
   {
-    volatile uint32_t *m0_timing = (volatile uint32_t *)(0x400D000CU);
-    uint32_t t = *m0_timing;
+    uint32_t t = QMI->M0_TIMING;
     t &= ~0x7FFU;                                    /* clear CLKDIV[7:0] and RXDELAY[10:8] */
-    t |= ((uint32_t)(RP_QMI_RXDELAY) << 8) | (uint32_t)(RP_QMI_CLKDIV);
+    t |= ((uint32_t)(RP_QMI_RXDELAY_EARLY) << 8) | (uint32_t)(RP_QMI_CLKDIV);
 #if defined(RP_QMI_MIN_DESELECT)
     t &= ~QMI_TIMING_MIN_DESELECT_Msk;
     t |= QMI_TIMING_MIN_DESELECT(RP_QMI_MIN_DESELECT);
 #endif
-    *m0_timing = t;
-    /* DSB ensures the MMIO write reaches the QMI peripheral before the dummy
-     * flash read triggers a QMI transaction with the new timing. */
-    __asm volatile ("dsb sy" ::: "memory");
-    __asm volatile ("isb" ::: "memory");
-    /* Dummy flash read to flush any in-flight XIP prefetch with old timing. */
-    (void)(*(volatile uint32_t *)0x10000000U);
-    __asm volatile ("dsb sy" ::: "memory");
-    __asm volatile ("isb" ::: "memory");
+    rp_qmi_write_timing(t);
   }
 #endif
 
@@ -420,6 +448,14 @@ void rp_clock_init(void) {
   while ((CLOCKS->CLK[RP_CLK_SYS].SELECTED & 2U) == 0U) {
     /* Wait for switch to aux */
   }
+
+#if defined(RP_QMI_CLKDIV) && (RP_QMI_RXDELAY > RP_QMI_CLKDIV)
+  /* PLL_SYS clocks the core now, so apply the board's RXDELAY. Until here
+   * the QMI read with RXDELAY equal to CLKDIV, which must also be inside
+   * the board's read window at this clock. */
+  rp_qmi_write_timing((QMI->M0_TIMING & ~QMI_TIMING_RXDELAY_Msk) |
+                      QMI_TIMING_RXDELAY((uint32_t)(RP_QMI_RXDELAY)));
+#endif
 
   /* CLK_USB = PLL_USB = 48 MHz */
   CLOCKS->XOR.CLK[RP_CLK_USB].CTRL =
